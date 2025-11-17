@@ -5,6 +5,7 @@
 # This module provides comprehensive expert distribution recording for MoE models.
 # It supports multiple recording modes:
 # - per_token: Records per-token expert selections in detail
+# - per_pass: Records per-forward-pass expert activation metrics
 # - stat: Records aggregate statistics across tokens
 # - stat_approx: Approximate statistics for distributed expert dispatch
 
@@ -108,7 +109,7 @@ class ExpertDistributionRecorder(ABC):
         """Initialize a new expert distribution recorder.
 
         Args:
-            recording_mode: One of "per_token", "stat", "stat_approx", or None
+            recording_mode: One of "per_token", "per_pass", "stat", "stat_approx", or None
             expert_location_metadata: Metadata about expert locations
             rank: Distributed rank
             device: Device to use (cuda or cpu)
@@ -319,6 +320,10 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
             return
         self._recording = False
 
+        # Reset gatherer and accumulator
+        self._gatherer.reset()
+        self._accumulator.reset()
+
         # Clear global buffer
         set_global_expert_counts_buffer(None)
 
@@ -332,8 +337,7 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
             )
 
         output = self._accumulator.dump(output_path=output_path)
-        self._gatherer.reset()
-        self._accumulator.reset()
+        # Don't reset here - reset happens in stop_record
         return output
 
     @property
@@ -380,6 +384,8 @@ class _SinglePassGatherer(ABC):
             return _StatGatherer(expert_location_metadata, rank, device)
         elif recording_mode == "stat_approx":
             return _StatApproxGatherer(expert_location_metadata, rank, device)
+        elif recording_mode == "per_pass":
+            return _PerPassGatherer(expert_location_metadata, rank, device)
         else:
             raise ValueError(f"Unknown recording mode: {recording_mode}")
 
@@ -577,6 +583,16 @@ class _StatApproxGatherer(_SinglePassGatherer):
         }
 
 
+class _PerPassGatherer(_StatGatherer):
+    """Gatherer for per-pass mode - collects expert counts per forward pass."""
+
+    def collect(self) -> Dict[str, Any]:
+        """Collect expert counts for this forward pass."""
+        result = super().collect()
+        result["type"] = "per_pass"  # Override type
+        return result
+
+
 # --------------------------------------- Accumulator -----------------------------------------
 
 
@@ -603,6 +619,8 @@ class _Accumulator(ABC):
             )
         elif recording_mode == "per_token":
             return _PerTokenAccumulator(expert_location_metadata, rank, device)
+        elif recording_mode == "per_pass":
+            return _PerPassAccumulator(expert_location_metadata, rank, device)
         else:
             raise ValueError(f"Unknown recording mode: {recording_mode}")
 
@@ -671,6 +689,70 @@ class _PerTokenAccumulator(_Accumulator):
             "records": processed_records,
             "num_layers": self._expert_location_metadata.num_layers,
             "num_physical_experts": self._expert_location_metadata.num_physical_experts,
+        }
+
+        if output_path:
+            logger.info(f"Saving expert distribution recording to {output_path}")
+            torch.save(output, output_path)
+
+        return output
+
+
+class _PerPassAccumulator(_Accumulator):
+    """Accumulates per-forward-pass expert activation metrics."""
+
+    def __init__(
+        self,
+        expert_location_metadata: ExpertLocationMetadata,
+        rank: int,
+        device: str,
+    ):
+        super().__init__(expert_location_metadata, rank, device)
+        self._pass_records = []
+
+    def append(self, forward_pass_id: int, single_pass_data: Dict[str, Any]) -> None:
+        """Store per-pass expert activation data."""
+        # Calculate expert activation metrics per forward pass
+        if "expert_count" in single_pass_data:
+            expert_counts = single_pass_data["expert_count"]
+
+            # Only append if there are actual expert activations
+            total_sum = expert_counts.sum().item()
+            if total_sum > 0:
+                # Calculate activated experts per layer
+                # expert_counts shape: (num_layers, num_experts)
+                activated_experts = (expert_counts > 0).float()
+                activated_per_layer = activated_experts.sum(dim=1)  # Sum across experts per layer
+                total_activated = activated_per_layer.sum().item()  # Total activated experts
+                avg_activated_per_layer = activated_per_layer.mean().item()
+
+                # Calculate expert utilization
+                total_possible_experts = expert_counts.numel()
+                expert_utilization = total_activated / total_possible_experts if total_possible_experts > 0 else 0
+
+                self._pass_records.append({
+                    "forward_pass_id": forward_pass_id,
+                    "rank": self._rank,
+                    "total_activated_experts": total_activated,
+                    "avg_activated_per_layer": round(avg_activated_per_layer, 3),
+                    "activated_per_layer": activated_per_layer.tolist(),
+                    "expert_utilization": round(expert_utilization, 4),
+                    "expert_counts": expert_counts.cpu().tolist(),
+                    "timestamp": time.time()
+                })
+
+    def reset(self) -> None:
+        """Reset accumulator."""
+        self._pass_records.clear()
+
+    def dump(self, output_path: Optional[str] = None) -> Dict[str, Any]:
+        """Dump per-pass records."""
+        logger.info(f"[PerPassAccumulator] Dumping {len(self._pass_records)} records")
+        output = {
+            "records": self._pass_records,
+            "num_layers": self._expert_location_metadata.num_layers,
+            "num_experts": self._expert_location_metadata.num_logical_experts,
+            "total_forward_passes": len(self._pass_records),
         }
 
         if output_path:
