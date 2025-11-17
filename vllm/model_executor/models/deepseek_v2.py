@@ -242,8 +242,10 @@ class DeepseekV2MoE(nn.Module):
         parallel_config: ParallelConfig,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        layer_idx: int | None = None,
     ):
         super().__init__()
+        self.layer_idx = layer_idx
         self.tp_size = get_tensor_model_parallel_world_size()
         self.tp_rank = get_tensor_model_parallel_rank()
 
@@ -334,6 +336,7 @@ class DeepseekV2MoE(nn.Module):
             n_shared_experts=config.n_shared_experts
             if rocm_aiter_ops.is_fusion_moe_shared_experts_enabled()
             else None,
+            layer_idx=self.layer_idx,
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -347,14 +350,33 @@ class DeepseekV2MoE(nn.Module):
         if self.is_sequence_parallel:
             hidden_states = sequence_parallel_chunk(hidden_states)
 
+        # Report expert selection for distribution recording
+        from vllm.distributed.eplb.expert_distribution_recorder import (
+            get_global_expert_distribution_recorder,
+        )
+        recorder = get_global_expert_distribution_recorder()
+
         if self.experts.is_internal_router:
             # In this case, the gate/router runs inside the FusedMoE class
+            # For internal router, we need to hook into the FusedMoE routing
+            # Context is already set at decoder layer level
             fused_moe_out = self.experts(
                 hidden_states=hidden_states, router_logits=hidden_states
             )
+        # Note: For internal router case, the expert selection happens inside FusedMoE
+        # and is recorded by the hooks in FusedMoE.select_experts
         else:
             # router_logits: (num_tokens, n_experts)
             router_logits, _ = self.gate(hidden_states)
+
+            if recorder is not None:
+                # Compute top-k expert indices
+                _, topk_ids = torch.topk(router_logits, self.top_k, dim=-1)
+                # Context is already set at decoder layer level
+                recorder.on_select_experts(
+                    layer_idx=None, topk_ids=topk_ids  # Will use current context
+                )
+
             fused_moe_out = self.experts(
                 hidden_states=hidden_states, router_logits=router_logits
             )
@@ -1126,6 +1148,7 @@ class DeepseekV2DecoderLayer(nn.Module):
                 parallel_config=parallel_config,
                 quant_config=quant_config,
                 prefix=f"{prefix}.mlp",
+                layer_idx=layer_idx,
             )
         else:
             self.mlp = DeepseekV2MLP(
@@ -1173,7 +1196,15 @@ class DeepseekV2DecoderLayer(nn.Module):
 
         # Fully Connected
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-        hidden_states = self.mlp(hidden_states)
+
+        # Set recorder context for MoE layers
+        from vllm.distributed.eplb.expert_distribution_recorder import get_global_expert_distribution_recorder
+        recorder = get_global_expert_distribution_recorder()
+        if recorder is not None and isinstance(self.mlp, DeepseekV2MoE):
+            with recorder.with_current_layer(self.layer_idx):
+                hidden_states = self.mlp(hidden_states)
+        else:
+            hidden_states = self.mlp(hidden_states)
 
         if isinstance(self.mlp, DeepseekV2MLP) and hidden_states.dtype == torch.float16:
             # Fix FP16 overflow

@@ -1175,21 +1175,29 @@ def gptq_marlin_repack(
 
 
 if hasattr(torch.ops._C, "gptq_marlin_repack"):
-
-    @register_fake("_C::gptq_marlin_repack")
-    def _gptq_marlin_repack_fake(
-        b_q_weight: torch.Tensor,
-        perm: torch.Tensor,
-        size_k: torch.SymInt,
-        size_n: torch.SymInt,
-        num_bits: int,
-    ) -> torch.Tensor:
-        pack_factor = 32 // num_bits
-        marlin_tile_size = 16
-        return torch.empty(
-            (size_k // marlin_tile_size, size_n * marlin_tile_size // pack_factor),
-            dtype=b_q_weight.dtype,
-            device=b_q_weight.device,
+    try:
+        @register_fake("_C::gptq_marlin_repack")
+        def _gptq_marlin_repack_fake(
+            b_q_weight: torch.Tensor,
+            perm: torch.Tensor,
+            size_k: torch.SymInt,
+            size_n: torch.SymInt,
+            num_bits: int,
+        ) -> torch.Tensor:
+            pack_factor = 32 // num_bits
+            marlin_tile_size = 16
+            return torch.empty(
+                (size_k // marlin_tile_size, size_n * marlin_tile_size // pack_factor),
+                dtype=b_q_weight.dtype,
+                device=b_q_weight.device,
+            )
+    except RuntimeError as e:
+        # Operator may already have a Meta implementation registered
+        # (e.g., by PyTorch itself or another registration)
+        if "already has an DispatchKey::Meta implementation" not in str(e):
+            raise
+        logger.debug(
+            "gptq_marlin_repack already has a Meta implementation, skipping fake registration"
         )
 
 
@@ -1201,20 +1209,28 @@ def awq_marlin_repack(
 
 
 if hasattr(torch.ops._C, "awq_marlin_repack"):
-
-    @register_fake("_C::awq_marlin_repack")
-    def _awq_marlin_repack_fake(
-        b_q_weight: torch.Tensor,
-        size_k: torch.SymInt,
-        size_n: torch.SymInt,
-        num_bits: int,
-    ) -> torch.Tensor:
-        pack_factor = 32 // num_bits
-        marlin_tile_size = 16
-        return torch.empty(
-            (size_k // marlin_tile_size, size_n * marlin_tile_size // pack_factor),
-            dtype=b_q_weight.dtype,
-            device=b_q_weight.device,
+    try:
+        @register_fake("_C::awq_marlin_repack")
+        def _awq_marlin_repack_fake(
+            b_q_weight: torch.Tensor,
+            size_k: torch.SymInt,
+            size_n: torch.SymInt,
+            num_bits: int,
+        ) -> torch.Tensor:
+            pack_factor = 32 // num_bits
+            marlin_tile_size = 16
+            return torch.empty(
+                (size_k // marlin_tile_size, size_n * marlin_tile_size // pack_factor),
+                dtype=b_q_weight.dtype,
+                device=b_q_weight.device,
+            )
+    except RuntimeError as e:
+        # Operator may already have a Meta implementation registered
+        # (e.g., by PyTorch itself or another registration)
+        if "already has an DispatchKey::Meta implementation" not in str(e):
+            raise
+        logger.debug(
+            "awq_marlin_repack already has a Meta implementation, skipping fake registration"
         )
 
 

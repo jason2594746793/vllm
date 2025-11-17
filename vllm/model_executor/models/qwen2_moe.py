@@ -122,8 +122,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         config: Qwen2MoeConfig,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        layer_idx: int | None = None,
     ):
         super().__init__()
+        self.layer_idx = layer_idx
         self.tp_size = get_tensor_model_parallel_world_size()
 
         if self.tp_size > config.num_experts:
@@ -165,6 +167,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             renormalize=config.norm_topk_prob,
             quant_config=quant_config,
             prefix=f"{prefix}.experts",
+            layer_idx=self.layer_idx,
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -313,6 +316,7 @@ class Qwen2MoeDecoderLayer(nn.Module):
         # Note: Qwen/Qwen2-57B-A14B-Instruct does not have
         # `mlp_only_layers` in the config.
         layer_idx = extract_layer_index(prefix)
+        self.layer_idx = layer_idx
         mlp_only_layers = (
             [] if not hasattr(config, "mlp_only_layers") else config.mlp_only_layers
         )
@@ -320,7 +324,7 @@ class Qwen2MoeDecoderLayer(nn.Module):
             config.num_experts > 0 and (layer_idx + 1) % config.decoder_sparse_step == 0
         ):
             self.mlp = Qwen2MoeSparseMoeBlock(
-                config=config, quant_config=quant_config, prefix=f"{prefix}.mlp"
+                config=config, quant_config=quant_config, prefix=f"{prefix}.mlp", layer_idx=self.layer_idx
             )
         else:
             self.mlp = Qwen2MoeMLP(
@@ -354,7 +358,15 @@ class Qwen2MoeDecoderLayer(nn.Module):
 
         # Fully Connected
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-        hidden_states = self.mlp(hidden_states)
+
+        # Set recorder context for MoE layers
+        from vllm.distributed.eplb.expert_distribution_recorder import get_global_expert_distribution_recorder
+        recorder = get_global_expert_distribution_recorder()
+        if recorder is not None and isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
+            with recorder.with_current_layer(self.layer_idx):
+                hidden_states = self.mlp(hidden_states)
+        else:
+            hidden_states = self.mlp(hidden_states)
         return hidden_states, residual
 
 

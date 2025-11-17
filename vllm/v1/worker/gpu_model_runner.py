@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from functools import reduce
 from itertools import product
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Dict, NamedTuple, Optional, TypeAlias, cast
 
 import numpy as np
 import torch
@@ -37,10 +37,17 @@ from vllm.config import (
 )
 from vllm.distributed.ec_transfer import get_ec_transfer, has_ec_transfer
 from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.distributed.eplb.expert_distribution_recorder import (
+    ExpertDistributionRecorder,
+    ExpertLocationMetadata,
+    get_global_expert_distribution_recorder,
+    set_global_expert_distribution_recorder,
+)
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.distributed.kv_transfer.kv_connector.utils import copy_kv_blocks
 from vllm.distributed.parallel_state import (
     get_dcp_group,
+    get_ep_group,
     get_pp_group,
     get_tp_group,
     graph_capture,
@@ -336,6 +343,28 @@ class GPUModelRunner(
         State of the expert parallelism load balancer.
 
         Will be lazily initialized when the model is loaded.
+        """
+
+        self.expert_distribution_recorder: ExpertDistributionRecorder = (
+            ExpertDistributionRecorder.init_new(
+                recording_mode=None,  # Will be configured later
+                expert_location_metadata=None,
+                rank=torch.distributed.get_rank()
+                if torch.distributed.is_initialized()
+                else 0,
+                device=str(device),
+            )
+        )
+        """
+        Expert distribution recorder for tracking MoE expert selection patterns.
+
+        Will be configured during model loading if the model is a MoE model.
+        """
+
+        self._forward_pass_id: int = 0
+        """
+        Counter for tracking forward pass iterations.
+        Used by expert distribution recorder to correlate expert selections.
         """
 
         # Lazy initializations
@@ -2648,7 +2677,13 @@ class GPUModelRunner(
             ),
             record_function_or_nullcontext("gpu_model_runner: forward"),
             self.maybe_get_kv_connector_output(scheduler_output) as kv_connector_output,
+            self.expert_distribution_recorder.with_forward_pass(
+                forward_pass_id=self._forward_pass_id
+            ),
         ):
+            # Increment forward pass counter
+            self._forward_pass_id += 1
+
             model_output = self._model_forward(
                 input_ids=input_ids,
                 positions=positions,
@@ -3153,6 +3188,11 @@ class GPUModelRunner(
                 old_global_expert_indices,
                 rank_mapping,
             )
+
+        # Configure expert distribution recording (no-op if metadata unavailable)
+        self.configure_expert_distribution_recording(
+            recording_mode="stat"  # Default to aggregated statistics
+        )
 
         if (
             self.vllm_config.compilation_config.mode
@@ -4892,3 +4932,196 @@ class GPUModelRunner(
         self.transfer_event.record()
         self.transfer_event.synchronize()
         return [row for row in pinned.numpy()]
+
+    # --------------------------------------- Expert Distribution Recording -----------------------------------------
+
+    def configure_expert_distribution_recording(
+        self,
+        recording_mode: Optional[str] = None,
+        enable_metrics: bool = False,
+        buffer_size: int = -1,
+    ) -> None:
+        """Configure expert distribution recording.
+
+        This should be called after model loading if expert recording is desired.
+
+        Args:
+            recording_mode: One of "per_token", "stat", "stat_approx", or None
+            enable_metrics: Whether to compute and log expert balancedness metrics
+            buffer_size: Size of recording buffer (-1 for unlimited)
+        """
+        logger.info(f"[ExpertRecorder] Configuring expert distribution recording...")
+        expert_location_metadata = self._get_expert_location_metadata()
+        if expert_location_metadata is None:
+            logger.warning(
+                "[ExpertRecorder] Could not extract expert location metadata from model. "
+                "Expert distribution recording will not be initialized."
+            )
+            return
+
+        # Initialize the recorder
+        rank = (
+            torch.distributed.get_rank()
+            if torch.distributed.is_initialized()
+            else 0
+        )
+        logger.info(
+            f"[ExpertRecorder] Initializing recorder with recording_mode={recording_mode}"
+        )
+        self.expert_distribution_recorder = ExpertDistributionRecorder.init_new(
+            recording_mode=recording_mode,
+            expert_location_metadata=expert_location_metadata,
+            rank=rank,
+            device=str(self.device),
+            buffer_size=buffer_size,
+            enable_metrics=enable_metrics,
+        )
+        set_global_expert_distribution_recorder(self.expert_distribution_recorder)
+
+        logger.info(
+            f"[ExpertRecorder] Expert distribution recording configured with mode={recording_mode}"
+        )
+
+    def _get_expert_location_metadata(
+        self,
+    ) -> Optional[ExpertLocationMetadata]:
+        """Extract expert location metadata from the model.
+
+        Returns:
+            ExpertLocationMetadata if the model is a MoE model, None otherwise.
+        """
+        model = self.get_model()
+        logger.info(f"[ExpertRecorder] Checking if model is MoE...")
+        hf_config = self.model_config.hf_config
+
+        if is_mixture_of_experts(model):
+            logger.info(
+                "[ExpertRecorder] Model implements MixtureOfExperts interface"
+            )
+            # Use the model interface to get expert metadata
+            num_logical_experts = model.num_logical_experts
+            # For buffer sizing, we need total layers, not just MoE layers
+            num_layers = getattr(
+                hf_config, "num_hidden_layers", getattr(hf_config, "num_layers", 32)
+            )
+        else:
+            logger.info(
+                "[ExpertRecorder] Model does not implement MixtureOfExperts; "
+                "falling back to config-based heuristics."
+            )
+            if not hasattr(hf_config, "num_experts"):
+                logger.info(
+                    "[ExpertRecorder] num_experts not found in config; "
+                    "treating model as non-MoE."
+                )
+                return None
+
+            logger.info(f"[ExpertRecorder] Extracting expert metadata from config...")
+            num_logical_experts = getattr(hf_config, "num_experts", 8)
+            num_layers = getattr(
+                hf_config, "num_hidden_layers", getattr(hf_config, "num_layers", 32)
+            )
+
+        logger.info(f"[ExpertRecorder] num_logical_experts={num_logical_experts}")
+
+        # Get expert parallelism info
+        ep_size = 1
+        try:
+            ep_size = get_ep_group().world_size
+        except AssertionError:
+            # For MoE models, experts are typically distributed across TP ranks
+            # even if EP is not explicitly enabled
+            tp_size = getattr(self.parallel_config, "tensor_parallel_size", 1)
+            if num_logical_experts > 0 and tp_size > 1:
+                ep_size = tp_size
+        else:
+            ep_size = 1
+
+        if num_logical_experts <= 0:
+            logger.info(
+                "[ExpertRecorder] Detected 0 experts; skipping expert recording setup."
+            )
+            return None
+
+        if ep_size <= 0:
+            ep_size = 1
+
+        if num_logical_experts % ep_size != 0:
+            logger.info(
+                "[ExpertRecorder] num_logical_experts=%d not divisible by ep_size=%d; "
+                "rounding local expert count up.",
+                num_logical_experts,
+                ep_size,
+            )
+
+        num_local_physical_experts = max(
+            1, (num_logical_experts + ep_size - 1) // ep_size
+        )
+        num_physical_experts = num_local_physical_experts * ep_size
+
+        logger.info(
+            f"[ExpertRecorder] Extracted metadata: "
+            f"num_layers={num_layers}, num_experts={num_logical_experts}, "
+            f"ep_size={ep_size}, num_local={num_local_physical_experts}"
+        )
+
+        return ExpertLocationMetadata(
+            num_layers=num_layers,
+            num_logical_experts=num_logical_experts,
+            num_physical_experts=num_physical_experts,
+            num_local_physical_experts=num_local_physical_experts,
+            ep_size=ep_size,
+        )
+
+    def start_expert_distribution_recording(self) -> None:
+        """Start recording expert distributions."""
+        self.expert_distribution_recorder.start_record()
+
+    def stop_expert_distribution_recording(self) -> None:
+        """Stop recording expert distributions."""
+        self.expert_distribution_recorder.stop_record()
+
+    def dump_expert_distribution_record(
+        self, output_path: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Dump the recorded expert distribution data.
+
+        Args:
+            output_path: Path to save the recording (optional)
+
+        Returns:
+            Dictionary containing recorded data
+        """
+        return self.expert_distribution_recorder.dump_record(output_path=output_path)
+
+    @property
+    def is_expert_distribution_recording(self) -> bool:
+        """Check if expert distribution recording is currently active."""
+        return self.expert_distribution_recorder.recording
+
+    def get_expert_distribution_recorder_state(self) -> Dict[str, Any]:
+        """Get the state of the expert distribution recorder.
+
+        This method is designed to be called via RPC to access the recorder
+        from the main process in multiprocess mode.
+
+        Returns:
+            Dictionary containing recorder state information
+        """
+        recorder = self.expert_distribution_recorder
+        return {
+            "has_recorder": True,
+            "_recording_mode": getattr(recorder, "_recording_mode", None),
+            "_gatherer": hasattr(recorder, "_gatherer"),
+            "_accumulator": hasattr(recorder, "_accumulator"),
+            "recording": getattr(recorder, "recording", False),
+        }
+
+    def check_expert_buffer(self) -> Dict[str, Any]:
+        """Check if expert buffer is available."""
+        buffer = self.expert_distribution_recorder.get_expert_counts_buffer()
+        return {
+            "buffer_available": buffer is not None,
+            "buffer_shape": buffer.shape if buffer is not None else None,
+            "buffer_device": buffer.device if buffer is not None else None,
+        }

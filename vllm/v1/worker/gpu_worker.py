@@ -637,6 +637,81 @@ class Worker(WorkerBase):
         # worker will always be healthy as long as it's running.
         return
 
+    def get_expert_distribution_recorder_state(self) -> dict:
+        """Get the state of the expert distribution recorder.
+
+        This method is designed to be called via RPC to access the recorder
+        from the main process in multiprocess mode.
+
+        Returns:
+            Dictionary containing recorder state information
+        """
+        recorder = self.model_runner.expert_distribution_recorder
+        return {
+            "has_recorder": True,
+            "_recording_mode": getattr(recorder, "_recording_mode", None),
+            "_gatherer": hasattr(recorder, "_gatherer"),
+            "_accumulator": hasattr(recorder, "_accumulator"),
+            "recording": getattr(recorder, "recording", False),
+        }
+
+    def configure_expert_distribution_recorder(
+        self,
+        recording_mode: str | None = None,
+        enable_metrics: bool = False,
+        buffer_size: int = -1,
+    ) -> dict:
+        """Configure the expert distribution recorder on the worker."""
+
+        self.model_runner.configure_expert_distribution_recording(
+            recording_mode=recording_mode,
+            enable_metrics=enable_metrics,
+            buffer_size=buffer_size,
+        )
+        recorder = self.model_runner.expert_distribution_recorder
+        return {
+            "recording_mode": getattr(recorder, "_recording_mode", None),
+            "recording": recorder.recording,
+        }
+
+    # Backward compatibility alias for older RPC name
+    def configure_expert_distribution_recording(
+        self,
+        recording_mode: str | None = None,
+        enable_metrics: bool = False,
+        buffer_size: int = -1,
+    ) -> dict:
+        return self.configure_expert_distribution_recorder(
+            recording_mode=recording_mode,
+            enable_metrics=enable_metrics,
+            buffer_size=buffer_size,
+        )
+
+    def start_expert_distribution_recording(self) -> bool:
+        """Start recording expert distribution statistics."""
+
+        self.model_runner.start_expert_distribution_recording()
+        return self.model_runner.is_expert_distribution_recording
+
+    def stop_expert_distribution_recording(self) -> bool:
+        """Stop recording expert distribution statistics."""
+
+        self.model_runner.stop_expert_distribution_recording()
+        return self.model_runner.is_expert_distribution_recording
+
+    def dump_expert_distribution_record(
+        self, output_path: str | None = None
+    ) -> dict | None:
+        """Dump the collected expert distribution record."""
+
+        return self.model_runner.dump_expert_distribution_record(
+            output_path=output_path
+        )
+
+    def check_expert_buffer(self) -> dict[str, Any]:
+        """Check if expert buffer is available."""
+        return self.model_runner.check_expert_buffer()
+
     def _eplb_before_scale_down(self, old_ep_size: int, new_ep_size: int) -> None:
         from vllm.distributed.parallel_state import get_ep_group
 

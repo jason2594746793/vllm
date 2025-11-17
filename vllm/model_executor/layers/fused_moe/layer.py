@@ -22,6 +22,10 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
 )
 from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.distributed.eplb.expert_distribution_recorder import (
+    get_global_expert_distribution_recorder,
+)
+from vllm.distributed.eplb.moe_hooks import report_expert_selection
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
@@ -324,6 +328,7 @@ class FusedMoE(CustomOp):
         expert_mapping: list[tuple[str, str, int, str]] | None = None,
         n_shared_experts: int | None = None,
         routing_method_type: int | None = None,
+        layer_idx: int | None = None,
     ):
         super().__init__()
 
@@ -506,6 +511,7 @@ class FusedMoE(CustomOp):
         self.e_score_correction_bias = e_score_correction_bias
         self.apply_router_weight_on_input = apply_router_weight_on_input
         self.activation = activation
+        self.layer_idx = layer_idx
 
         if self.scoring_func != "softmax" and not self.use_grouped_topk:
             raise ValueError(
@@ -1326,6 +1332,7 @@ class FusedMoE(CustomOp):
         zero_expert_num: int | None = None,
         zero_expert_type: str | None = None,
         num_fused_shared_experts: int = 0,
+        layer_idx: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Route the input hidden states to the top-k experts based on the
@@ -1425,6 +1432,26 @@ class FusedMoE(CustomOp):
             )
 
         assert topk_ids.dtype == indices_type or indices_type is None
+
+        # Report expert selection for distribution recording
+        from vllm.distributed.eplb.expert_distribution_recorder import (
+            get_global_expert_distribution_recorder,
+        )
+        recorder = get_global_expert_distribution_recorder()
+        if recorder is not None:
+            # Use layer_idx if available, otherwise use current context
+            effective_layer_idx = layer_idx
+            if effective_layer_idx is None and recorder._current_layer_idx is not None:
+                effective_layer_idx = recorder._current_layer_idx
+
+            if effective_layer_idx is not None:
+                if recorder._recording_mode == "stat":
+                    # Use torch.compile-compatible atomic recording for stat mode
+                    from vllm.distributed.eplb.moe_hooks import record_expert_selection_atomic
+                    record_expert_selection_atomic(effective_layer_idx, topk_ids)
+                else:
+                    # Use traditional callback for other modes
+                    recorder.on_select_experts(effective_layer_idx, topk_ids)
 
         # Compute zero expert result if needed
         if (
@@ -1684,143 +1711,152 @@ class FusedMoE(CustomOp):
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         assert self.quant_method is not None
 
-        self.ensure_moe_quant_config_init()
-        self.ensure_dp_chunking_init()
-
-        has_separate_shared_experts = (
-            not isinstance(self.quant_method, FusedMoEModularMethod)
-            and self.shared_experts is not None
-        )
-
-        use_chunked_impl = self.use_dp_chunking
-
-        use_shared_experts_stream = (
-            has_separate_shared_experts
-            and not use_chunked_impl
-            and self.shared_experts_stream is not None
-            and (
-                hidden_states.shape[0]
-                <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
-            )
-        )
-
-        if use_shared_experts_stream:
-            assert self.shared_experts_stream is not None
-
-            # Clone BEFORE switching streams to avoid race condition
-            # where routed_expert kernel may mutate hidden_states.
-            hidden_states_clone = hidden_states.clone()
-
-            # Record that the clone will be used by shared_experts_stream
-            # to avoid gc issue from deallocation of hidden_states_clone
-            # For more details: https://docs.pytorch.org/docs/stable/generated/torch.Tensor.record_stream.html # noqa: E501
-            # NOTE: We dont need shared_output.record_stream(current_stream())
-            # because we synch the streams before using shared_output.
-            hidden_states_clone.record_stream(self.shared_experts_stream)
-
-            # Mark sync start point for the separate shared experts
-            # stream here since we want to run in parallel with the
-            # router/gate (next op below)
-            assert self.shared_experts_stream is not None
-            self.shared_experts_stream.wait_stream(current_stream())
-
-        # If router/gate provided, then apply it here.
-        # (Note: This code runs only when "overlapped mode" is on to allow
-        #        parallel execution of shared experts with the FusedMoE via
-        #        separate cuda stream)
-        if self.gate is not None:
-            router_logits, _ = self.gate(hidden_states)
-
-        if use_chunked_impl:
-            return self.forward_impl_chunked(
-                hidden_states, router_logits, has_separate_shared_experts
-            )
-
-        do_naive_dispatch_combine: bool = self.dp_size > 1 and not isinstance(
-            self.quant_method, FusedMoEModularMethod
-        )
-
-        ctx = get_forward_context()
-        sp_ctx = (
-            ctx.dp_metadata.sp_local_sizes(self.sp_size)
-            if ctx.dp_metadata
+        # Use context manager for layer tracking if layer_idx is available
+        recorder = get_global_expert_distribution_recorder()
+        ctx_manager = (
+            recorder.with_current_layer(self.layer_idx)
+            if self.layer_idx is not None and recorder is not None
             else nullcontext()
         )
 
-        with sp_ctx:
-            if do_naive_dispatch_combine:
-                hidden_states_combined, router_logits = get_ep_group().dispatch(
-                    hidden_states, router_logits, self.is_sequence_parallel
-                )
+        with ctx_manager:
+            self.ensure_moe_quant_config_init()
+            self.ensure_dp_chunking_init()
 
-            # Matrix multiply.
-            final_hidden_states = self.quant_method.apply(
-                layer=self,
-                x=hidden_states_combined
-                if do_naive_dispatch_combine
-                else hidden_states,
-                router_logits=router_logits,
-                top_k=self.top_k,
-                renormalize=self.renormalize,
-                use_grouped_topk=self.use_grouped_topk,
-                global_num_experts=self.global_num_experts,
-                expert_map=self.expert_map
-                if not self.rocm_aiter_fmoe_enabled
-                else self.expert_mask,
-                topk_group=self.topk_group,
-                num_expert_group=self.num_expert_group,
-                custom_routing_function=self.custom_routing_function,
-                scoring_func=self.scoring_func,
-                routed_scaling_factor=self.routed_scaling_factor,
-                e_score_correction_bias=self.e_score_correction_bias,
-                activation=self.activation,
-                apply_router_weight_on_input=self.apply_router_weight_on_input,
-                enable_eplb=self.enable_eplb,
-                expert_load_view=self.expert_load_view,
-                logical_to_physical_map=self.logical_to_physical_map,
-                logical_replica_count=self.logical_replica_count,
+            has_separate_shared_experts = (
+                not isinstance(self.quant_method, FusedMoEModularMethod)
+                and self.shared_experts is not None
             )
 
-            if has_separate_shared_experts:
-                assert self.shared_experts is not None
+            use_chunked_impl = self.use_dp_chunking
 
-                if use_shared_experts_stream:
-                    # Run shared experts in parallel on a separate stream
-                    # NOTE: We start the separate stream here and mark the
-                    # sync end point immediately after it is done. This is
-                    # important to avoid excessive stream allocations by the cuda
-                    # graph replay later.
-                    with torch.cuda.stream(self.shared_experts_stream):
-                        # Note that hidden_states clone() is necessary here to avoid
-                        # conflict with the main stream
-                        shared_output = self.shared_experts(hidden_states_clone)
-                    current_stream().wait_stream(self.shared_experts_stream)
-                else:
-                    shared_output = self.shared_experts(hidden_states)
-
-                final_hidden_states = (
-                    shared_output,
-                    final_hidden_states,
+            use_shared_experts_stream = (
+                has_separate_shared_experts
+                and not use_chunked_impl
+                and self.shared_experts_stream is not None
+                and (
+                    hidden_states.shape[0]
+                    <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
                 )
-            elif self.zero_expert_num is not None and self.zero_expert_num > 0:
-                assert isinstance(final_hidden_states, tuple)
-                final_hidden_states, zero_expert_result = final_hidden_states
+            )
 
-            def combine_output(states: torch.Tensor) -> torch.Tensor:
+            if use_shared_experts_stream:
+                assert self.shared_experts_stream is not None
+
+                # Clone BEFORE switching streams to avoid race condition
+                # where routed_expert kernel may mutate hidden_states.
+                hidden_states_clone = hidden_states.clone()
+
+                # Record that the clone will be used by shared_experts_stream
+                # to avoid gc issue from deallocation of hidden_states_clone
+                # For more details: https://docs.pytorch.org/docs/stable/generated/torch.Tensor.record_stream.html # noqa: E501
+                # NOTE: We dont need shared_output.record_stream(current_stream())
+                # because we synch the streams before using shared_output.
+                hidden_states_clone.record_stream(self.shared_experts_stream)
+
+                # Mark sync start point for the separate shared experts
+                # stream here since we want to run in parallel with the
+                # router/gate (next op below)
+                assert self.shared_experts_stream is not None
+                self.shared_experts_stream.wait_stream(current_stream())
+
+            # If router/gate provided, then apply it here.
+            # (Note: This code runs only when "overlapped mode" is on to allow
+            #        parallel execution of shared experts with the FusedMoE via
+            #        separate cuda stream)
+            if self.gate is not None:
+                router_logits, _ = self.gate(hidden_states)
+
+            if use_chunked_impl:
+                return self.forward_impl_chunked(
+                    hidden_states, router_logits, has_separate_shared_experts
+                )
+
+            do_naive_dispatch_combine: bool = self.dp_size > 1 and not isinstance(
+                self.quant_method, FusedMoEModularMethod
+            )
+
+            ctx = get_forward_context()
+            sp_ctx = (
+                ctx.dp_metadata.sp_local_sizes(self.sp_size)
+                if ctx.dp_metadata
+                else nullcontext()
+            )
+
+            with sp_ctx:
                 if do_naive_dispatch_combine:
-                    states = get_ep_group().combine(states, self.is_sequence_parallel)
-                return states
+                    hidden_states_combined, router_logits = get_ep_group().dispatch(
+                        hidden_states, router_logits, self.is_sequence_parallel
+                    )
 
-            if self.shared_experts is not None:
-                return (
-                    final_hidden_states[0],
-                    combine_output(final_hidden_states[1]),
+                # Matrix multiply.
+                final_hidden_states = self.quant_method.apply(
+                    layer=self,
+                    x=hidden_states_combined
+                    if do_naive_dispatch_combine
+                    else hidden_states,
+                    router_logits=router_logits,
+                    top_k=self.top_k,
+                    renormalize=self.renormalize,
+                    use_grouped_topk=self.use_grouped_topk,
+                    global_num_experts=self.global_num_experts,
+                    expert_map=self.expert_map
+                    if not self.rocm_aiter_fmoe_enabled
+                    else self.expert_mask,
+                    topk_group=self.topk_group,
+                    num_expert_group=self.num_expert_group,
+                    custom_routing_function=self.custom_routing_function,
+                    scoring_func=self.scoring_func,
+                    routed_scaling_factor=self.routed_scaling_factor,
+                    e_score_correction_bias=self.e_score_correction_bias,
+                    activation=self.activation,
+                    apply_router_weight_on_input=self.apply_router_weight_on_input,
+                    enable_eplb=self.enable_eplb,
+                    expert_load_view=self.expert_load_view,
+                    logical_to_physical_map=self.logical_to_physical_map,
+                    logical_replica_count=self.logical_replica_count,
                 )
-            elif self.zero_expert_num is not None and self.zero_expert_num > 0:
-                assert isinstance(final_hidden_states, torch.Tensor)
-                return (combine_output(final_hidden_states), zero_expert_result)
-            else:
-                return combine_output(final_hidden_states)
+
+                if has_separate_shared_experts:
+                    assert self.shared_experts is not None
+
+                    if use_shared_experts_stream:
+                        # Run shared experts in parallel on a separate stream
+                        # NOTE: We start the separate stream here and mark the
+                        # sync end point immediately after it is done. This is
+                        # important to avoid excessive stream allocations by the cuda
+                        # graph replay later.
+                        with torch.cuda.stream(self.shared_experts_stream):
+                            # Note that hidden_states clone() is necessary here to avoid
+                            # conflict with the main stream
+                            shared_output = self.shared_experts(hidden_states_clone)
+                        current_stream().wait_stream(self.shared_experts_stream)
+                    else:
+                        shared_output = self.shared_experts(hidden_states)
+
+                    final_hidden_states = (
+                        shared_output,
+                        final_hidden_states,
+                    )
+                elif self.zero_expert_num is not None and self.zero_expert_num > 0:
+                    assert isinstance(final_hidden_states, tuple)
+                    final_hidden_states, zero_expert_result = final_hidden_states
+
+                def combine_output(states: torch.Tensor) -> torch.Tensor:
+                    if do_naive_dispatch_combine:
+                        states = get_ep_group().combine(states, self.is_sequence_parallel)
+                    return states
+
+                if self.shared_experts is not None:
+                    return (
+                        final_hidden_states[0],
+                        combine_output(final_hidden_states[1]),
+                    )
+                elif self.zero_expert_num is not None and self.zero_expert_num > 0:
+                    assert isinstance(final_hidden_states, torch.Tensor)
+                    return (combine_output(final_hidden_states), zero_expert_result)
+                else:
+                    return combine_output(final_hidden_states)
 
     @classmethod
     def make_expert_params_mapping(
