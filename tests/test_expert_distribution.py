@@ -3,16 +3,12 @@
 vLLM Expert Distribution Demo
 
 Usage:
-  python test_expert_distribution.py                    # Test all models sequentially
-  python test_expert_distribution.py <model_name>      # Test specific model
+  python test_expert_distribution.py <model_name>   
 
 Examples:
   python test_expert_distribution.py Qwen/Qwen1.5-MoE-A2.7B
   python test_expert_distribution.py deepseek-ai/DeepSeek-Coder-V2-Lite-Instruct
 
-Note: Uses aggressive GPU memory cleanup to allow loading multiple models
-in the same process. 
-memory-constrained systems should run models separately.
 """
 
 import torch
@@ -24,24 +20,17 @@ from typing import Dict, List, Any, Optional
 from vllm import LLM, SamplingParams
 
 
-# Model configurations to test
-MODEL_CONFIGS = [
-    {
-        "model_path": "Qwen/Qwen1.5-MoE-A2.7B",
-        "tp_size": 4,
-        "gpu_memory_utilization": 0.4,
-    },
-    {
-        "model_path": "deepseek-ai/DeepSeek-Coder-V2-Lite-Instruct",
-        "tp_size": 4,
-        "gpu_memory_utilization": 0.4,
-    }
-]
+# Default model configuration
+DEFAULT_MODEL_CONFIG = {
+    "model_path": "Qwen/Qwen1.5-MoE-A2.7B",
+    "tp_size": 4,
+    "gpu_memory_utilization": 0.4,
+}
 
 
-def get_model_configs():
-    """Return the list of model configurations to test."""
-    return MODEL_CONFIGS
+def get_default_model_config():
+    """Return the default model configuration."""
+    return DEFAULT_MODEL_CONFIG
 
 
 def create_llm_model(model_name: str, gpu_memory_utilization: float = 0.4):
@@ -340,239 +329,232 @@ def analyze_per_pass_mode(data: dict) -> dict:
     return results
 
 
-def print_model_configs():
-    """Print the model configurations that will be tested."""
-    print("Models to be tested:")
-    print("=" * 50)
-    for i, config in enumerate(MODEL_CONFIGS, 1):
-        print(f"{i}. {config['model_path']}")
-        print(f"   Tensor Parallel Size: {config['tp_size']}")
-        print(f"   GPU Memory Utilization: {config['gpu_memory_utilization']}")
-        print()
+def print_usage_info():
+    """Print usage information and default model."""
+    print("vLLM Expert Distribution Test")
+    print("=" * 40)
+    print(f"Default model: {DEFAULT_MODEL_CONFIG['model_path']}")
+    print(f"Tensor Parallel Size: {DEFAULT_MODEL_CONFIG['tp_size']}")
+    print(f"GPU Memory Utilization: {DEFAULT_MODEL_CONFIG['gpu_memory_utilization']}")
+    print()
+    print("Usage: python test_expert_distribution.py <model_name>")
+    print("If no model is specified, the default model will be used.")
+    print()
 
 
-def print_comprehensive_results(all_results: list):
-    """Print comprehensive results for all models."""
+def print_results(result: dict):
+    """Print results for the tested model."""
     print("\n" + "=" * 80)
-    print("COMPREHENSIVE EXPERT DISTRIBUTION ANALYSIS RESULTS")
+    print("EXPERT DISTRIBUTION ANALYSIS RESULTS")
     print("=" * 80)
 
-    for result in all_results:
-        print(f"\n MODEL: {result['model_name']}")
-        print(f"   Path: {result['model_path']}")
-        print("-" * 60)
+    print(f"\n MODEL: {result['model_name']}")
+    print(f"   Path: {result['model_path']}")
+    print("-" * 60)
 
-        print("    INPUT/OUTPUT:")
-        print(f"   Input: {result['input_prompt']}")
+    print("    INPUT/OUTPUT:")
+    print(f"   Input: {result['input_prompt']}")
 
-        for mode_name, mode_data in result['modes'].items():
-            print(f"\n  {mode_name.upper()} MODE:")
-            print("-" * 40)
+    for mode_name, mode_data in result['modes'].items():
+        print(f"\n  {mode_name.upper()} MODE:")
+        print("-" * 40)
 
-            if not mode_data.get('success', False):
-                print(f"   ❌ Failed: {mode_data.get('error', 'Unknown error')}")
-                continue
+        if not mode_data.get('success', False):
+            print(f"   ❌ Failed: {mode_data.get('error', 'Unknown error')}")
+            continue
 
-            print(f"   Output: {mode_data.get('output_text', 'No output')}")
-            print()
+        print(f"   Output: {mode_data.get('output_text', 'No output')}")
+        print()
 
-            # Print analysis results
-            analysis = mode_data.get('analysis', {})
-            if analysis:
-                if mode_name == "stat":
-                    print("    STATISTICS:")
-                    for key, value in analysis.items():
-                        if key == "expert_totals":
-                            print(f"     tokens per expert: {value}")
-                        elif key == "top_experts":
-                            print("     Top experts by load:")
-                            for idx, load in value:
-                                print(f"       Expert {idx}: {load} tokens")
-                        elif key == "coefficient_of_variation":
-                            print(f"     CV: {value} (lower = more balanced)")
-                        elif key == "load_balancedness":
-                            print(f"     Load Balancedness: {value} (higher = more balanced)")
-                        elif key == "activation_std":
-                            print(f"     ACTIVATION VARIATION: ±{value} experts (std dev)")
-                        elif key == "activation_variation":
-                            print(f"     ACTIVATION COEFFICIENT OF VARIATION: {value:.1%}")
-                        elif key == "prefill":
-                            print(f"       PREFILL:")
-                            print(f"       Forward passes: {value['forward_passes']}")
-                            print(f"       Avg experts activated: {value['avg_experts_activated']}")
-                        elif key == "decode":
-                            print(f"       DECODE PHASE:")
-                            print(f"       Forward passes: {value['forward_passes']}")
-                            print(f"       Avg experts activated: {value['avg_experts_activated']}")
-                            if value['forward_passes'] <= 5:  # Show individual if not too many
-                                decode_str = ", ".join([f"F{i+2}:{a}" for i, a in enumerate(value['per_forward_activations'])])
-                                print(f"       Per-forward: {decode_str}")
-                        else:
-                            print(f"     {key.replace('_', ' ').title()}: {value}")
-                elif mode_name == "per_token":
-                    print("    PER-TOKEN ANALYSIS:")
-                    for key, value in analysis.items():
-                        if key == "sample_routing":
-                            print("     Sample routing (first 3 layers):")
-                            for layer, experts in value.items():
-                                print(f"       Layer {layer}: Experts {experts}")
-                        else:
-                            print(f"     {key.replace('_', ' ').title()}: {value}")
-                elif mode_name == "per_pass":
-                    print("    PER-PASS ANALYSIS:")
-                    for key, value in analysis.items():
-                        if key == "per_pass_activations":
-                            print(f"     Per-pass activations: {value}")
-                        elif key == "prefill_activation":
-                            print(f"     PREFILL: Avg experts activated: {value}")
-                        elif key == "decode_avg_activation":
-                            print(f"     DECODE: Avg experts activated: {value} ({analysis.get('decode_passes', 0)} passes)")
-                        elif key == "activation_variation":
-                            print(f"     ACTIVATION VARIATION: ±{value} experts (std dev)")
-                        else:
-                            print(f"     {key.replace('_', ' ').title()}: {value}")
+        # Print analysis results
+        analysis = mode_data.get('analysis', {})
+        if analysis:
+            if mode_name == "stat":
+                print("    STATISTICS:")
+                for key, value in analysis.items():
+                    if key == "expert_totals":
+                        print(f"     tokens per expert: {value}")
+                    elif key == "top_experts":
+                        print("     Top experts by load:")
+                        for idx, load in value:
+                            print(f"       Expert {idx}: {load} tokens")
+                    elif key == "coefficient_of_variation":
+                        print(f"     CV: {value} (lower = more balanced)")
+                    elif key == "load_balancedness":
+                        print(f"     Load Balancedness: {value} (higher = more balanced)")
+                    elif key == "activation_std":
+                        print(f"     ACTIVATION VARIATION: ±{value} experts (std dev)")
+                    elif key == "activation_variation":
+                        print(f"     ACTIVATION COEFFICIENT OF VARIATION: {value:.1%}")
+                    elif key == "prefill":
+                        print(f"       PREFILL:")
+                        print(f"       Forward passes: {value['forward_passes']}")
+                        print(f"       Avg experts activated: {value['avg_experts_activated']}")
+                    elif key == "decode":
+                        print(f"       DECODE PHASE:")
+                        print(f"       Forward passes: {value['forward_passes']}")
+                        print(f"       Avg experts activated: {value['avg_experts_activated']}")
+                        if value['forward_passes'] <= 5:  # Show individual if not too many
+                            decode_str = ", ".join([f"F{i+2}:{a}" for i, a in enumerate(value['per_forward_activations'])])
+                            print(f"       Per-forward: {decode_str}")
+                    else:
+                        print(f"     {key.replace('_', ' ').title()}: {value}")
+            elif mode_name == "per_token":
+                print("    PER-TOKEN ANALYSIS:")
+                for key, value in analysis.items():
+                    if key == "sample_routing":
+                        print("     Sample routing (first 3 layers):")
+                        for layer, experts in value.items():
+                            print(f"       Layer {layer}: Experts {experts}")
+                    else:
+                        print(f"     {key.replace('_', ' ').title()}: {value}")
+            elif mode_name == "per_pass":
+                print("    PER-PASS ANALYSIS:")
+                for key, value in analysis.items():
+                    if key == "per_pass_activations":
+                        print(f"     Per-pass activations: {value}")
+                    elif key == "prefill_activation":
+                        print(f"     PREFILL: Avg experts activated: {value}")
+                    elif key == "decode_avg_activation":
+                        print(f"     DECODE: Avg experts activated: {value} ({analysis.get('decode_passes', 0)} passes)")
+                    elif key == "activation_variation":
+                        print(f"     ACTIVATION VARIATION: ±{value} experts (std dev)")
+                    else:
+                        print(f"     {key.replace('_', ' ').title()}: {value}")
 
-            # Print raw data (first 10 rows with explanations)
-            raw_data = mode_data.get('raw_data')
-            if raw_data:
-                print(f"\n    RAW DATA ({mode_name.upper()}) - First rows:")
-                if mode_name == "stat":
-                    print("     STAT shows token counts per expert per layer")
-                    print("     Format: [pass][layer][expert_counts]")
-                    if raw_data.get('aggregated_expert_counts'):
-                        counts = raw_data['aggregated_expert_counts']
-                        print(f"     Sample (first pass, 3 layers, 8 experts each):")
-                        for pass_idx, pass_data in enumerate(counts[:1]):
-                            if isinstance(pass_data, list) and len(pass_data) > 0:
-                                for layer_idx, layer_data in enumerate(pass_data[:3]):
-                                    if isinstance(layer_data, list):
-                                        expert_str = ', '.join(map(str, layer_data[:8]))
-                                        if len(layer_data) > 8:
-                                            expert_str += "..."
-                                        print(f"       Layer {layer_idx}: [{expert_str}]")
-                                if len(pass_data) > 3:
-                                    print(f"       ... +{len(pass_data) - 3} more layers")
-                    print(f"     Model: {raw_data.get('num_layers')} layers × {raw_data.get('num_experts')} experts")
-                elif mode_name == "per_token":
-                    print("     PER_TOKEN shows routing path of each token through layers")
-                    print("     Each token visits different experts at each layer (top-k routing)")
-                    print("     Format: Layer X: [expert_ids] means token used these experts at that layer")
-                    if isinstance(raw_data, list) and len(raw_data) > 0:
-                        print("     Sample routing (first 2 tokens, first 4 layers each):")
-                        for token_idx in range(min(2, len(raw_data))):  # First 2 tokens
-                            print(f"       Token {token_idx}:")
-                            record = raw_data[token_idx]
-                            if isinstance(record, dict):
-                                if 'topk_ids_of_layer' in record and record['topk_ids_of_layer']:
-                                    layer_data = record['topk_ids_of_layer']
-                                    for layer_idx, expert_ids in list(layer_data.items())[:4]:  # First 4 layers
-                                        valid_experts = [e for e in expert_ids if e != -1]
+        # Print raw data (first 10 rows with explanations)
+        raw_data = mode_data.get('raw_data')
+        if raw_data:
+            print(f"\n    RAW DATA ({mode_name.upper()}) - First rows:")
+            if mode_name == "stat":
+                print("     STAT shows token counts per expert per layer")
+                print("     Format: [pass][layer][expert_counts]")
+                if raw_data.get('aggregated_expert_counts'):
+                    counts = raw_data['aggregated_expert_counts']
+                    print(f"     Sample (first pass, 3 layers, 8 experts each):")
+                    for pass_idx, pass_data in enumerate(counts[:1]):
+                        if isinstance(pass_data, list) and len(pass_data) > 0:
+                            for layer_idx, layer_data in enumerate(pass_data[:3]):
+                                if isinstance(layer_data, list):
+                                    expert_str = ', '.join(map(str, layer_data[:8]))
+                                    if len(layer_data) > 8:
+                                        expert_str += "..."
+                                    print(f"       Layer {layer_idx}: [{expert_str}]")
+                            if len(pass_data) > 3:
+                                print(f"       ... +{len(pass_data) - 3} more layers")
+                print(f"     Model: {raw_data.get('num_layers')} layers × {raw_data.get('num_experts')} experts")
+            elif mode_name == "per_token":
+                print("     PER_TOKEN shows routing path of each token through layers")
+                print("     Each token visits different experts at each layer (top-k routing)")
+                print("     Format: Layer X: [expert_ids] means token used these experts at that layer")
+                if isinstance(raw_data, list) and len(raw_data) > 0:
+                    print("     Sample routing (first 2 tokens, first 4 layers each):")
+                    for token_idx in range(min(2, len(raw_data))):  # First 2 tokens
+                        print(f"       Token {token_idx}:")
+                        record = raw_data[token_idx]
+                        if isinstance(record, dict):
+                            if 'topk_ids_of_layer' in record and record['topk_ids_of_layer']:
+                                layer_data = record['topk_ids_of_layer']
+                                for layer_idx, expert_ids in list(layer_data.items())[:4]:  # First 4 layers
+                                    valid_experts = [e for e in expert_ids if e != -1]
+                                    if valid_experts:
+                                        print(f"         Layer {layer_idx}: [{', '.join(map(str, valid_experts))}]")
+                            elif 'topk_ids' in record:
+                                topk_ids = record['topk_ids']
+                                if isinstance(topk_ids, list) and len(topk_ids) > 0:
+                                    for layer_idx, layer_experts in enumerate(topk_ids[:4]):  # First 4 layers
+                                        # Flatten nested lists and filter out -1 values
+                                        if isinstance(layer_experts, list):
+                                            if isinstance(layer_experts[0], list):  # Nested structure
+                                                valid_experts = []
+                                                for sublist in layer_experts:
+                                                    if isinstance(sublist, list):
+                                                        valid_experts.extend([e for e in sublist if e != -1])
+                                                    elif sublist != -1:
+                                                        valid_experts.append(sublist)
+                                                valid_experts = list(set(valid_experts))  # Remove duplicates
+                                                valid_experts.sort()  # Sort for consistency
+                                            else:  # Flat list
+                                                valid_experts = [e for e in layer_experts if e != -1]
+                                        else:
+                                            valid_experts = [layer_experts] if layer_experts != -1 else []
+
                                         if valid_experts:
                                             print(f"         Layer {layer_idx}: [{', '.join(map(str, valid_experts))}]")
-                                elif 'topk_ids' in record:
-                                    topk_ids = record['topk_ids']
-                                    if isinstance(topk_ids, list) and len(topk_ids) > 0:
-                                        for layer_idx, layer_experts in enumerate(topk_ids[:4]):  # First 4 layers
-                                            # Flatten nested lists and filter out -1 values
-                                            if isinstance(layer_experts, list):
-                                                if isinstance(layer_experts[0], list):  # Nested structure
-                                                    valid_experts = []
-                                                    for sublist in layer_experts:
-                                                        if isinstance(sublist, list):
-                                                            valid_experts.extend([e for e in sublist if e != -1])
-                                                        elif sublist != -1:
-                                                            valid_experts.append(sublist)
-                                                    valid_experts = list(set(valid_experts))  # Remove duplicates
-                                                    valid_experts.sort()  # Sort for consistency
-                                                else:  # Flat list
-                                                    valid_experts = [e for e in layer_experts if e != -1]
-                                            else:
-                                                valid_experts = [layer_experts] if layer_experts != -1 else []
+                        print()  # Add blank line between tokens
+            elif mode_name == "per_pass":
+                print("     PER_PASS shows expert activation metrics per forward pass")
+                print("     Each record represents one complete forward pass through the model")
+                print("     Format: Pass ID, avg experts activated per layer, total experts, utilization")
+                if isinstance(raw_data, list) and len(raw_data) > 0:
+                    print("     Sample forward passes:")
+                    for record in raw_data:
+                        if isinstance(record, dict):
+                            pass_id = record.get('forward_pass_id', 'N/A')
+                            avg_activation = record.get('avg_activated_per_layer', 'N/A')
+                            total_activation = record.get('total_activated_experts', 'N/A')
+                            utilization = record.get('expert_utilization', 'N/A')
+                            print(f"       Pass {pass_id}: Avg={avg_activation}, Total={total_activation}, Utilization={utilization:.1%}")
 
-                                            if valid_experts:
-                                                print(f"         Layer {layer_idx}: [{', '.join(map(str, valid_experts))}]")
-                            print()  # Add blank line between tokens
-                elif mode_name == "per_pass":
-                    print("     PER_PASS shows expert activation metrics per forward pass")
-                    print("     Each record represents one complete forward pass through the model")
-                    print("     Format: Pass ID, avg experts activated per layer, total experts, utilization")
-                    if isinstance(raw_data, list) and len(raw_data) > 0:
-                        print("     Sample forward passes:")
-                        for record in raw_data:
-                            if isinstance(record, dict):
-                                pass_id = record.get('forward_pass_id', 'N/A')
-                                avg_activation = record.get('avg_activated_per_layer', 'N/A')
-                                total_activation = record.get('total_activated_experts', 'N/A')
-                                utilization = record.get('expert_utilization', 'N/A')
-                                print(f"       Pass {pass_id}: Avg={avg_activation}, Total={total_activation}, Utilization={utilization:.1%}")
-
-        print("\n" + "=" * 60)
+    print("\n" + "=" * 60)
 
 
 def main():
     """Main demo function."""
-    print("vLLM Expert Distribution Recording Demo")
-    print("=" * 50)
+    print("vLLM Expert Distribution Test")
+    print("=" * 40)
 
-    # Print model configurations
-    print_model_configs()
+    # Print usage info
+    print_usage_info()
 
-    # Check for command line arguments
+    # Get model configuration
     if len(sys.argv) > 1:
-        # Test specific model
-        requested_model = sys.argv[1]
-        models_to_test = [config for config in MODEL_CONFIGS if requested_model in config['model_path']]
-        if not models_to_test:
-            print(f"Model '{requested_model}' not found in configuration. Available models:")
-            for config in MODEL_CONFIGS:
-                print(f"  - {config['model_path']}")
-            return
-        print(f"Testing specific model: {requested_model}")
+        model_name = sys.argv[1]
+        model_config = {
+            "model_path": model_name,
+            "tp_size": 4,
+            "gpu_memory_utilization": 0.4,
+        }
+        print(f"Testing model: {model_name}")
     else:
-        # Test all models
-        models_to_test = MODEL_CONFIGS
-        print("Note: Each model loads into GPU memory. If you get memory errors,")
-        print("try running each model separately: python test_expert_distribution.py <model_name>")
-        print()
+        model_config = get_default_model_config()
+        print(f"Using default model: {model_config['model_path']}")
 
-    # Collect results for all models
-    all_results = []
+    print("-" * 50)
 
-    for model_config in models_to_test:
-        model_name = model_config['model_path']
-        print(f"🔧 Loading and testing {model_name}...")
-        print("-" * 50)
+    # Test the model
+    llm = None
+    result = None
+    try:
+        llm = create_llm_model(model_config['model_path'], model_config['gpu_memory_utilization'])
+        result = run_expert_analysis(llm, model_config)
+        print(f"✅ Completed testing {model_config['model_path'].split('/')[-1]}")
 
-        llm = None
-        try:
-            llm = create_llm_model(model_name, model_config['gpu_memory_utilization'])
-            result = run_expert_analysis(llm, model_config)
-            all_results.append(result)
-            print(f"✅ Completed testing {model_name.split('/')[-1]}")
+    except Exception as e:
+        print(f"❌ Failed to test {model_config['model_path']}: {e}")
+        if "Free memory" in str(e):
+            print("💡 Tip: Reduce gpu_memory_utilization or try a different model")
 
-        except Exception as e:
-            print(f"❌ Failed to test {model_name}: {e}")
-            if "Free memory" in str(e):
-                print("💡 Tip: Try running models separately or reduce gpu_memory_utilization")
-            # Still add failed result for reporting
-            failed_result = {
-                "model_name": model_name.split('/')[-1],
-                "model_path": model_name,
-                "input_prompt": "Write a simple Python function to calculate factorial.",
-                "modes": {
-                    "stat": {"success": False, "error": str(e)},
-                    "per_token": {"success": False, "error": str(e)},
-                    "per_pass": {"success": False, "error": str(e)}
-                }
+        # Create failed result for reporting
+        result = {
+            "model_name": model_config['model_path'].split('/')[-1],
+            "model_path": model_config['model_path'],
+            "input_prompt": "Write a simple Python function to calculate factorial.",
+            "modes": {
+                "stat": {"success": False, "error": str(e)},
+                "per_token": {"success": False, "error": str(e)},
+                "per_pass": {"success": False, "error": str(e)}
             }
-            all_results.append(failed_result)
-        finally:
-            # Aggressive cleanup to free GPU memory
-            if llm is not None:
-                force_llm_shutdown(llm)
+        }
 
-    # Print comprehensive results
-    print_comprehensive_results(all_results)
+    finally:
+        # Print results
+        if result:
+            print_results(result)
+
+        # Cleanup
+        if llm is not None:
+            force_llm_shutdown(llm)
 
 
 if __name__ == "__main__":
