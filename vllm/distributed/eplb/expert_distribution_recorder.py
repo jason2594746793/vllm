@@ -31,21 +31,25 @@ def record_expert_selections_atomic(
     """
     Record expert selections using atomic operations that are torch.compile compatible.
     This function uses only PyTorch operations and can be traced by torch.compile.
+    CUDA graph compatible: avoids CPU-side conditionals that break graph capture.
     """
     # Flatten and filter valid expert IDs (-1 indicates padding/invalid)
+    # Follow SGLang's approach: use masked_fill instead of conditional to avoid CPU sync
     topk_ids_flat = topk_ids.flatten()
+    
+    # Ensure tensors are on the same device (important for CUDA graph compatibility)
+    if topk_ids_flat.device != expert_counts.device:
+        topk_ids_flat = topk_ids_flat.to(expert_counts.device)
+    
     mask = topk_ids_flat != -1
-
-    if mask.any():
-        # Use scatter_add with atomic operations on GPU
-        valid_ids = topk_ids_flat[mask]
-        # Ensure valid_ids is on the same device and is long type
-        valid_ids = valid_ids.to(expert_counts.device).long()
-        # Create a tensor of ones for the count increments
-        ones = torch.ones_like(valid_ids, dtype=expert_counts.dtype)
-
-        # Atomic add to the expert counts - this is torch.compile compatible
-        expert_counts[layer_idx].scatter_add_(0, valid_ids, ones)
+    
+    # Use scatter_add unconditionally - masked_fill ensures invalid indices don't affect results
+    # This avoids CPU-side conditionals that break CUDA graph capture
+    index = topk_ids_flat.masked_fill(~mask, 0).long()
+    src = mask.int()
+    
+    # Atomic add to the expert counts - this is torch.compile and CUDA graph compatible
+    expert_counts[layer_idx].scatter_add_(dim=0, index=index, src=src)
 
 logger = logging.getLogger(__name__)
 
@@ -237,6 +241,11 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
             enable_metrics,
         )
 
+        # Set up global buffer early so it's available during CUDA graph capture
+        # This ensures the buffer pointer is captured into CUDA graphs
+        if hasattr(self._gatherer, 'get_expert_counts_buffer'):
+            set_global_expert_counts_buffer(self._gatherer.get_expert_counts_buffer())
+
         if enable_metrics:
             logger.info(
                 "ExpertDistributionRecorder auto-starting due to enable_metrics=True"
@@ -259,28 +268,49 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
         prev_pass_id = self._current_forward_pass_id
         self._current_forward_pass_id = forward_pass_id
 
+        # Match SGLang's approach: only reset when recording is active
+        # Operations are still captured into CUDA graphs even when recording isn't active
+        # This ensures operations are available during execution
         if self._recording:
             self._gatherer.reset()
 
         try:
             yield
         finally:
+            # Only collect and accumulate when actually recording (not just capturing)
+            # During CUDA graph capture, operations are captured but not collected
             if self._recording:
                 single_pass_data = self._gatherer.collect()
                 self._accumulator.append(forward_pass_id, single_pass_data)
 
             self._current_forward_pass_id = prev_pass_id
 
-    def on_select_experts(self, layer_idx: int, topk_ids: torch.Tensor) -> None:
-        """Record expert selection."""
-        if not self._recording:
+    def on_select_experts(self, layer_idx: int | None, topk_ids: torch.Tensor) -> None:
+        """Record expert selection.
+        
+        prefers _current_layer_idx from context manager,
+        falls back to layer_idx parameter. Allows operations during CUDA graph capture.
+        """
+        is_capturing = torch.get_device_module().is_current_stream_capturing()
+        if not (self._recording or is_capturing):
             return
-        # Use current layer context if layer_idx is not provided
-        if layer_idx is None:
-            layer_idx = self._current_layer_idx
-        if layer_idx is None:
+        
+        # Prefer _current_layer_idx from context manager (matches SGLang pattern)
+        if self._current_layer_idx is not None:
+            effective_layer_idx = self._current_layer_idx
+        elif layer_idx is not None:
+            effective_layer_idx = layer_idx
+        else:
             return
-        self._gatherer.on_select_experts(layer_idx, topk_ids)
+        
+        # During CUDA graph capture, only allow CUDA graph compatible gatherers
+        # _StatGatherer uses GPU tensor operations (scatter_add_) which are compatible
+        # _PerTokenGatherer uses Python lists which are NOT compatible
+        if is_capturing and not self._recording:
+            if not hasattr(self._gatherer, '_expert_count'):
+                return
+            
+        self._gatherer.on_select_experts(effective_layer_idx, topk_ids)
 
     def get_expert_counts_buffer(self) -> Optional[torch.Tensor]:
         """Get the GPU buffer for expert counts (for torch.compile compatibility)."""
@@ -294,7 +324,9 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
         num_tokens_per_expert: torch.Tensor,
     ) -> None:
         """Record expert dispatch information."""
-        if not self._recording or self._current_layer_idx is None:
+        # Allow recording during CUDA graph capture (similar to SGLang)
+        is_capturing = torch.get_device_module().is_current_stream_capturing()
+        if not ((self._recording or is_capturing) and self._current_layer_idx is not None):
             return
         self._gatherer.on_expert_dispatch(layer_idx, num_tokens_per_expert)
 
@@ -517,8 +549,13 @@ class _StatGatherer(_SinglePassGatherer):
 
     def on_select_experts(self, layer_idx: int, topk_ids: torch.Tensor) -> None:
         """Accumulate expert selection counts."""
-        # Use the torch.compile compatible recording function
-        record_expert_selections_atomic(self._expert_count, layer_idx, topk_ids)
+        # Match SGLang's approach: operate directly on self._expert_count
+        # This ensures the buffer is always accessible, even during CUDA graph capture
+        topk_ids_flat = topk_ids.flatten()
+        mask = topk_ids_flat != -1
+        self._expert_count[layer_idx, :].scatter_add_(
+            dim=0, index=topk_ids_flat.masked_fill(~mask, 0).long(), src=mask.int()
+        )
 
     def get_expert_counts_buffer(self) -> torch.Tensor:
         """Get the GPU buffer for expert counts (for torch.compile compatibility)."""

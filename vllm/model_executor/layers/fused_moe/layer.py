@@ -1434,24 +1434,17 @@ class FusedMoE(CustomOp):
         assert topk_ids.dtype == indices_type or indices_type is None
 
         # Report expert selection for distribution recording
+        # operations are captured into CUDA graphs
+        # even when recording isn't active yet, ensuring they're available during execution
+        # We pass layer_idx as a fallback, but on_select_experts prefers _current_layer_idx
         from vllm.distributed.eplb.expert_distribution_recorder import (
             get_global_expert_distribution_recorder,
         )
         recorder = get_global_expert_distribution_recorder()
         if recorder is not None:
-            # Use layer_idx if available, otherwise use current context
-            effective_layer_idx = layer_idx
-            if effective_layer_idx is None and recorder._current_layer_idx is not None:
-                effective_layer_idx = recorder._current_layer_idx
-
-            if effective_layer_idx is not None:
-                if recorder._recording_mode == "stat":
-                    # Use torch.compile-compatible atomic recording for stat mode
-                    from vllm.distributed.eplb.moe_hooks import record_expert_selection_atomic
-                    record_expert_selection_atomic(effective_layer_idx, topk_ids)
-                else:
-                    # Use traditional callback for other modes
-                    recorder.on_select_experts(effective_layer_idx, topk_ids)
+            # Pass layer_idx as fallback, but on_select_experts will prefer _current_layer_idx
+            # if it's set via with_current_layer context 
+            recorder.on_select_experts(layer_idx, topk_ids)
 
         # Compute zero expert result if needed
         if (

@@ -4968,15 +4968,38 @@ class GPUModelRunner(
         logger.info(
             f"[ExpertRecorder] Initializing recorder with recording_mode={recording_mode}"
         )
-        self.expert_distribution_recorder = ExpertDistributionRecorder.init_new(
-            recording_mode=recording_mode,
-            expert_location_metadata=expert_location_metadata,
-            rank=rank,
-            device=str(self.device),
-            buffer_size=buffer_size,
-            enable_metrics=enable_metrics,
-        )
-        set_global_expert_distribution_recorder(self.expert_distribution_recorder)
+        # Reuse existing recorder if it exists to preserve CUDA graph buffer references.
+        # Creating a new recorder would break CUDA graphs captured with the old buffer.
+        if hasattr(self, 'expert_distribution_recorder') and self.expert_distribution_recorder is not None:
+            existing_mode = getattr(self.expert_distribution_recorder, '_recording_mode', None)
+            if existing_mode == recording_mode:
+                logger.info(
+                    f"[ExpertRecorder] Recorder already exists with mode={existing_mode}, reusing"
+                )
+            else:
+                logger.warning(
+                    f"[ExpertRecorder] Changing recording mode from {existing_mode} to {recording_mode}. "
+                    "This may break CUDA graphs if they were already captured."
+                )
+                self.expert_distribution_recorder = ExpertDistributionRecorder.init_new(
+                    recording_mode=recording_mode,
+                    expert_location_metadata=expert_location_metadata,
+                    rank=rank,
+                    device=str(self.device),
+                    buffer_size=buffer_size,
+                    enable_metrics=enable_metrics,
+                )
+                set_global_expert_distribution_recorder(self.expert_distribution_recorder)
+        else:
+            self.expert_distribution_recorder = ExpertDistributionRecorder.init_new(
+                recording_mode=recording_mode,
+                expert_location_metadata=expert_location_metadata,
+                rank=rank,
+                device=str(self.device),
+                buffer_size=buffer_size,
+                enable_metrics=enable_metrics,
+            )
+            set_global_expert_distribution_recorder(self.expert_distribution_recorder)
 
         logger.info(
             f"[ExpertRecorder] Expert distribution recording configured with mode={recording_mode}"

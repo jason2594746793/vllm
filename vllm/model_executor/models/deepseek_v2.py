@@ -372,9 +372,8 @@ class DeepseekV2MoE(nn.Module):
             if recorder is not None:
                 # Compute top-k expert indices
                 _, topk_ids = torch.topk(router_logits, self.top_k, dim=-1)
-                # Context is already set at decoder layer level
                 recorder.on_select_experts(
-                    layer_idx=None, topk_ids=topk_ids  # Will use current context
+                    layer_idx=self.layer_idx, topk_ids=topk_ids
                 )
 
             fused_moe_out = self.experts(

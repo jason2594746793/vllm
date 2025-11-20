@@ -42,7 +42,6 @@ def create_llm_model(model_name: str, gpu_memory_utilization: float = 0.4):
         gpu_memory_utilization=gpu_memory_utilization,
         disable_log_stats=True,
         tensor_parallel_size=4,
-        enforce_eager=True,
     )
 
 
@@ -465,7 +464,7 @@ def print_results(result: dict):
                                     for layer_idx, layer_experts in enumerate(topk_ids[:4]):  # First 4 layers
                                         # Flatten nested lists and filter out -1 values
                                         if isinstance(layer_experts, list):
-                                            if isinstance(layer_experts[0], list):  # Nested structure
+                                            if len(layer_experts) > 0 and isinstance(layer_experts[0], list):  # Nested structure
                                                 valid_experts = []
                                                 for sublist in layer_experts:
                                                     if isinstance(sublist, list):
@@ -474,7 +473,7 @@ def print_results(result: dict):
                                                         valid_experts.append(sublist)
                                                 valid_experts = list(set(valid_experts))  # Remove duplicates
                                                 valid_experts.sort()  # Sort for consistency
-                                            else:  # Flat list
+                                            else:  # Flat list or empty list
                                                 valid_experts = [e for e in layer_experts if e != -1]
                                         else:
                                             valid_experts = [layer_experts] if layer_experts != -1 else []

@@ -139,6 +139,7 @@ class FusedMoEModularMethod(FusedMoEMethodBase, CustomOp):
             logical_replica_count=logical_replica_count,
             global_num_experts=global_num_experts,
             zero_expert_num=zero_expert_num,
+            layer_idx=getattr(layer, "layer_idx", None),
             zero_expert_type=zero_expert_type,
         )
 

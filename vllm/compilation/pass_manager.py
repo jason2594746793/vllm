@@ -17,7 +17,17 @@ if current_platform.is_cuda_alike():
     from .activation_quant_fusion import ActivationQuantFusionPass
     from .fusion import RMSNormQuantFusionPass
     from .fusion_attn import AttnFusionPass
-    from .qk_norm_rope_fusion import QKNormRoPEFusionPass
+    # Lazy import to avoid errors when torch ops are not available
+    # The qk_norm_rope_fusion module accesses torch.ops._C.fused_qk_norm_rope
+    # at module level, which may not be available if vLLM wasn't built with custom ops
+    QKNormRoPEFusionPass = None
+    try:
+        from .qk_norm_rope_fusion import QKNormRoPEFusionPass
+    except (AttributeError, ImportError, RuntimeError):
+        # torch.ops._C.fused_qk_norm_rope may not be available
+        # This is expected if vLLM wasn't built with custom torch ops
+        # Silently catch the error - we'll log a warning later if the pass is enabled
+        QKNormRoPEFusionPass = None
     from .sequence_parallelism import SequenceParallelismPass
 
 if current_platform.is_cuda():
@@ -111,7 +121,13 @@ class PostGradPassManager(CustomGraphPass):
                 self.passes += [AttnFusionPass(config)]
 
             if self.pass_config.enable_qk_norm_rope_fusion:
-                self.passes += [QKNormRoPEFusionPass(config)]
+                if QKNormRoPEFusionPass is None:
+                    logger.warning_once(
+                        "QK Norm + RoPE fusion is enabled but the required torch op "
+                        "is not available. The fusion will be skipped."
+                    )
+                else:
+                    self.passes += [QKNormRoPEFusionPass(config)]
 
             # needs a functional graph
             self.post_cleanup = PostCleanupPass(config)

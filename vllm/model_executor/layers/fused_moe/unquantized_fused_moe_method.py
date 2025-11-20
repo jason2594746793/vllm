@@ -367,6 +367,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, CustomOp):
             indices_type=self.topk_indices_dtype,
             enable_eplb=enable_eplb,
             expert_map=expert_map,
+            layer_idx=getattr(layer, "layer_idx", None),
             expert_load_view=expert_load_view,
             logical_to_physical_map=logical_to_physical_map,
             logical_replica_count=logical_replica_count,
